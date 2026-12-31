@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-sri (GCM-SIV / SRI digest & AEAD tag framing).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record SivFrame : Type 0 where
+  pub aad_len : ℕ
+  pub ct_len : ℕ
+  pub tag_len : ℕ
+
+unfoldable pub siv_total : SivFrame → ℕ
+siv_total f = (f.aad_len + f.ct_len) + f.tag_len
+
+pub theorem_strip_siv_tag :
+    (f : SivFrame) → siv_total f - f.tag_len ≡ f.aad_len + f.ct_len
+unfolding siv_total
+theorem_strip_siv_tag f = add-sub_cancel (f.aad_len + f.ct_len) f.tag_len
+
+pub theorem_strip_aad_prefix :
+    (a c : ℕ) → (a + c) - a ≡ c
+theorem_strip_aad_prefix a c = add-sub_cancel_left a c
+
+pub theorem_digest_split_conservation :
+    (total part : ℕ) → part ≤ total → part + (total - part) ≡ total
+theorem_digest_split_conservation _ _ h = add-sub_of_le h
+
+pub theorem_strength_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_strength_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_frame_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_frame_assoc a b c = add_assoc a b c

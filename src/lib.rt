@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-sri`: Production-Grade Pure-Rattle W3C Subresource Integrity (`SRI`) Generator, Parser & Verifier.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained FIPS 180-4 `SHA-256`, `SHA-384`, and `SHA-512` cryptographic digests
+//! - RFC 4648 Base64 (& Base64url-tolerant) integrity token encoder & parser (`sha256-...`, `sha384-...`, `sha512-...`)
+//! - Optional `?opt=val` W3C SRI §3.1 integrity options preservation
+//! - W3C SRI §3.3.2 **Strongest-Algorithm Prioritization** (`sha512 > sha384 > sha256`), graceful forward-compatible
+//!   skipping of unknown future hash prefixes, and constant-time digest comparison!
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SriAlg {
+    Sha256 = 1,
+    Sha384 = 2,
+    Sha512 = 3,
+}
+
+impl SriAlg {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            SriAlg::Sha256 => "sha256",
+            SriAlg::Sha384 => "sha384",
+            SriAlg::Sha512 => "sha512",
+        }
+    }
+
+    pub fn digest_len(self) -> usize {
+        match self {
+            SriAlg::Sha256 => 32,
+            SriAlg::Sha384 => 48,
+            SriAlg::Sha512 => 64,
+        }
+    }
+
+    pub fn from_prefix(s: &str) -> Option<SriAlg> {
+        if s.eq_ignore_ascii_case("sha256") {
+            Some(SriAlg::Sha256)
+        } else if s.eq_ignore_ascii_case("sha384") {
+            Some(SriAlg::Sha384)
+        } else if s.eq_ignore_ascii_case("sha512") {
+            Some(SriAlg::Sha512)
+        } else {
+            None
+        }
+    }
+
+    pub fn compute(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            SriAlg::Sha256 => sha256(data).to_vec(),
+            SriAlg::Sha384 => sha384(data).to_vec(),
+            SriAlg::Sha512 => sha512(data).to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SriError {
+    EmptyMetadata,
+    NoSupportedDigest,
+    MalformedBase64,
+    InvalidDigestLength,
+    IntegrityMismatch,
+}
+
+// ---------------------------------------------------------------------------
+// Self-contained FIPS 180-4 SHA-256, SHA-384 & SHA-512
+// ---------------------------------------------------------------------------
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256(input: &[u8]) -> [u8; 32] {
+    let mut data = Vec::from(input);
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    for chunk in data.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (st, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *st = st.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+const K512: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+fn sha512_core(mut h: [u64; 8], input: &[u8]) -> [u64; 8] {
+    let mut data = Vec::from(input);
+    let bit_len = (data.len() as u128) * 8;
+    data.push(0x80);
+    while (data.len() % 128) != 112 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in data.chunks_exact(128) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            let off = i * 8;
+            w[i] = u64::from_be_bytes(chunk[off..off + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K512[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (st, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *st = st.wrapping_add(add);
+        }
+    }
+    h
+}
+
+pub fn sha384(input: &[u8]) -> [u8; 48] {
+    let h = sha512_core(
+        [
+            0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+            0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+        ],
+        input,
+    );
+    let mut out = [0u8; 48];
+    for i in 0..6 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+pub fn sha512(input: &[u8]) -> [u8; 64] {
+    let h = sha512_core(
+        [
+            0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+            0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+        ],
+        input,
+    );
+    let mut out = [0u8; 64];
+    for i in 0..8 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4648 Base64 (padded standard + Base64url-tolerant decoder per W3C SRI §3.1)
+// ---------------------------------------------------------------------------
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_STD[((n >> 18) & 63) as usize] as char);
+        out.push(B64_STD[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_STD[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_STD[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn base64_decode_sri(s: &str) -> Result<Vec<u8>, SriError> {
+    let trimmed = s.trim_end_matches('=');
+    if trimmed.is_empty() || (trimmed.len() % 4) == 1 {
+        return Err(SriError::MalformedBase64);
+    }
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (26 + (b - b'a')) as u32,
+            b'0'..=b'9' => (52 + (b - b'0')) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(SriError::MalformedBase64),
+        };
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err(SriError::MalformedBase64);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SriExpression {
+    pub alg: SriAlg,
+    pub digest: Vec<u8>,
+    pub options: Option<String>,
+}
+
+impl SriExpression {
+    pub fn compute(alg: SriAlg, payload: &[u8]) -> Self {
+        Self {
+            alg,
+            digest: alg.compute(payload),
+            options: None,
+        }
+    }
+
+    pub fn with_options(mut self, opts: &str) -> Self {
+        self.options = Some(String::from(opts));
+        self
+    }
+
+    pub fn to_token(&self) -> String {
+        let b64 = base64_encode(&self.digest);
+        match &self.options {
+            Some(opt) if !opt.is_empty() => format!("{}-{}?{}", self.alg.prefix(), b64, opt),
+            _ => format!("{}-{}", self.alg.prefix(), b64),
+        }
+    }
+}
+
+/// W3C Subresource Integrity (`integrity="..."`) metadata collection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SriMetadata {
+    pub expressions: Vec<SriExpression>,
+    pub ignored_unknown_count: usize,
+}
+
+impl SriMetadata {
+    pub fn from_bytes(alg: SriAlg, payload: &[u8]) -> Self {
+        Self {
+            expressions: vec![SriExpression::compute(alg, payload)],
+            ignored_unknown_count: 0,
+        }
+    }
+
+    pub fn from_bytes_multi(algs: &[SriAlg], payload: &[u8]) -> Self {
+        Self {
+            expressions: algs
+                .iter()
+                .map(|&a| SriExpression::compute(a, payload))
+                .collect(),
+            ignored_unknown_count: 0,
+        }
+    }
+
+    /// Parses a W3C `integrity` attribute string (whitespace-separated `alg-base64[?options]`).
+    pub fn parse(integrity_attr: &str) -> Result<Self, SriError> {
+        let tokens: Vec<&str> = integrity_attr.split_ascii_whitespace().collect();
+        if tokens.is_empty() {
+            return Err(SriError::EmptyMetadata);
+        }
+        let mut expressions = Vec::new();
+        let mut ignored_unknown_count = 0usize;
+
+        for tok in tokens {
+            let Some((alg_str, rest)) = tok.split_once('-') else {
+                ignored_unknown_count += 1;
+                continue;
+            };
+            let (b64_part, opt_part) = match rest.split_once('?') {
+                Some((b, o)) => (b, Some(String::from(o))),
+                None => (rest, None),
+            };
+            let Some(alg) = SriAlg::from_prefix(alg_str) else {
+                // W3C SRI §3.3.3: unknown hash functions MUST be ignored for forward compatibility
+                ignored_unknown_count += 1;
+                continue;
+            };
+            let digest = base64_decode_sri(b64_part)?;
+            if digest.len() != alg.digest_len() {
+                return Err(SriError::InvalidDigestLength);
+            }
+            expressions.push(SriExpression {
+                alg,
+                digest,
+                options: opt_part,
+            });
+        }
+
+        if expressions.is_empty() {
+            return Err(SriError::NoSupportedDigest);
+        }
+        Ok(Self {
+            expressions,
+            ignored_unknown_count,
+        })
+    }
+
+    pub fn strongest_algorithm(&self) -> Option<SriAlg> {
+        self.expressions.iter().map(|e| e.alg).max()
+    }
+
+    pub fn to_attribute_value(&self) -> String {
+        self.expressions
+            .iter()
+            .map(|e| e.to_token())
+            .collect::<Vec<String>>()
+            .join(" ")
+    }
+
+    /// Verifies `payload` per W3C SRI §3.3–3.4: selects ONLY the strongest recognized algorithm
+    /// group and succeeds iff at least one expression in that strongest group matches in constant time.
+    pub fn verify(&self, payload: &[u8]) -> Result<SriAlg, SriError> {
+        let strongest = self.strongest_algorithm().ok_or(SriError::NoSupportedDigest)?;
+        let actual = strongest.compute(payload);
+        let mut matched_any = 0u8;
+
+        for expr in &self.expressions {
+            if expr.alg == strongest && expr.digest.len() == actual.len() {
+                let mut diff = 0u8;
+                for (a, b) in actual.iter().zip(expr.digest.iter()) {
+                    diff |= a ^ b;
+                }
+                if diff == 0 {
+                    matched_any = 1;
+                }
+            }
+        }
+        if matched_any == 1 {
+            Ok(strongest)
+        } else {
+            Err(SriError::IntegrityMismatch)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_w3c_sri_spec_hello_world_sha384_vector() {
+        // Verbatim W3C Subresource Integrity specification Section 1 example:
+        let script = b"alert('Hello, world.');";
+        let expected = "sha384-H8BRh8j48O9oYatfu5AZzq6A9RINhZO5H16dQZngK7T62em8MUt1FLm52t+eX6xO";
+        let generated = SriMetadata::from_bytes(SriAlg::Sha384, script);
+        assert_eq!(generated.to_attribute_value(), expected);
+
+        let parsed = SriMetadata::parse(expected).unwrap();
+        assert_eq!(parsed.verify(script), Ok(SriAlg::Sha384));
+        assert_eq!(parsed.verify(b"alert('Tampered!');"), Err(SriError::IntegrityMismatch));
+    }
+
+    #[test]
+    fn nist_fips_180_4_abc_vectors_across_sha256_sha384_and_sha512() {
+        let m = SriMetadata::from_bytes_multi(
+            &[SriAlg::Sha256, SriAlg::Sha384, SriAlg::Sha512],
+            b"abc",
+        );
+        let attr = m.to_attribute_value();
+        assert!(attr.contains("sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="));
+        assert!(attr.contains("sha384-ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP/W+2AhgcroefMI1i67KE0yCWn"));
+        assert!(attr.contains("sha512-3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="));
+        assert_eq!(SriMetadata::parse(&attr).unwrap().verify(b"abc"), Ok(SriAlg::Sha512));
+    }
+
+    #[test]
+    fn strongest_algorithm_prioritization_blocks_weak_hash_downgrade() {
+        let payload_good = b"console.log('v1');";
+        let payload_evil = b"console.log('evil');";
+        // Suppose sha256 matches `payload_evil` while stronger sha512 matches `payload_good`:
+        let sha256_evil = SriExpression::compute(SriAlg::Sha256, payload_evil).to_token();
+        let sha512_good = SriExpression::compute(SriAlg::Sha512, payload_good).to_token();
+        let combined = format!("{} {}", sha256_evil, sha512_good);
+
+        let meta = SriMetadata::parse(&combined).unwrap();
+        assert_eq!(meta.strongest_algorithm(), Some(SriAlg::Sha512));
+        // Even though sha256 matches `payload_evil`, SRI MUST reject `payload_evil` because strongest (sha512) fails!
+        assert_eq!(meta.verify(payload_evil), Err(SriError::IntegrityMismatch));
+        assert_eq!(meta.verify(payload_good), Ok(SriAlg::Sha512));
+    }
+
+    #[test]
+    fn dual_hash_same_strongest_algorithm_allows_dual_asset_rollout() {
+        let v1 = b"bundle-v1";
+        let v2 = b"bundle-v2";
+        let attr = format!(
+            "{} {}",
+            SriExpression::compute(SriAlg::Sha384, v1).to_token(),
+            SriExpression::compute(SriAlg::Sha384, v2).to_token()
+        );
+        let meta = SriMetadata::parse(&attr).unwrap();
+        assert_eq!(meta.verify(v1), Ok(SriAlg::Sha384));
+        assert_eq!(meta.verify(v2), Ok(SriAlg::Sha384));
+        assert_eq!(meta.verify(b"bundle-v3"), Err(SriError::IntegrityMismatch));
+    }
+
+    #[test]
+    fn ignores_unknown_future_algorithms_and_preserves_options() {
+        let valid_256 = SriExpression::compute(SriAlg::Sha256, b"asset")
+            .with_options("ct=application/javascript")
+            .to_token();
+        let attr = format!("blake999-AAAA {} unknowntoken", valid_256);
+        let meta = SriMetadata::parse(&attr).unwrap();
+        assert_eq!(meta.ignored_unknown_count, 2);
+        assert_eq!(meta.expressions[0].options.as_deref(), Some("ct=application/javascript"));
+        assert_eq!(meta.verify(b"asset"), Ok(SriAlg::Sha256));
+    }
+
+    #[test]
+    fn rejects_empty_only_unknown_wrong_length_or_corrupt_base64() {
+        assert_eq!(SriMetadata::parse("   "), Err(SriError::EmptyMetadata));
+        assert_eq!(SriMetadata::parse("sha999-AAAA"), Err(SriError::NoSupportedDigest));
+        assert_eq!(SriMetadata::parse("sha256-AAAA"), Err(SriError::InvalidDigestLength));
+        assert_eq!(SriMetadata::parse("sha256-not!base64!"), Err(SriError::MalformedBase64));
+    }
+}
